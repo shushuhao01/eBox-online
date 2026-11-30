@@ -46,7 +46,18 @@
             <div class="form-item">
               <div class="form-label">
                 系统公告
-                <span class="hint">客户端首页公告栏；按发送方式保存设置即生效推送，也可直接点「立即发送」</span>
+                <span class="hint">正式版与游戏版各自独立发布，仅对应版本客户端收到；按发送方式保存设置即生效推送，也可直接点「立即发送」</span>
+              </div>
+
+              <div class="notice-options">
+                <span class="notice-option-label">版本通道</span>
+                <el-radio-group v-model="noticeChannel">
+                  <el-radio-button label="formal">正式版公告</el-radio-button>
+                  <el-radio-button label="game">游戏版公告</el-radio-button>
+                </el-radio-group>
+                <span class="hint">
+                  {{ noticeChannel === 'game' ? '仅游戏版客户端收到，正式版不受影响' : '仅正式版客户端收到，游戏版不受影响' }}
+                </span>
               </div>
 
               <div class="notice-status">
@@ -608,6 +619,7 @@ import {
   type PendingNotice,
   type NoticeState,
   type NoticeSendResult,
+  type NoticeChannel,
 } from '@/api/config'
 import { changePassword } from '@/api/users'
 import {
@@ -637,6 +649,10 @@ const policy = reactive<SystemConfig>({
   notice_content: '',
   notice_strong: '0',
   notice_link: '',
+  notice_game_title: '',
+  notice_game_content: '',
+  notice_game_strong: '0',
+  notice_game_link: '',
   notice_published: null,
   notice_pending_task: null,
   online_threshold_minutes: '30',
@@ -648,12 +664,23 @@ const forceOnline = ref(false)
 const saving = ref(false)
 const cleaning = ref(false)
 
-// ============ 系统公告 ============
-const noticeForm = reactive({ title: '', content: '', strong: false, link: '' })
+// ============ 系统公告（正式版 / 游戏版各自独立） ============
+const noticeChannel = ref<NoticeChannel>('formal')
+const noticeChannelLabel = computed(() => (noticeChannel.value === 'game' ? '游戏版' : '正式版'))
+// 两个版本的草稿各自保存，切换通道不互相覆盖
+const noticeDrafts = reactive<
+  Record<NoticeChannel, { title: string; content: string; strong: boolean; link: string }>
+>({
+  formal: { title: '', content: '', strong: false, link: '' },
+  game: { title: '', content: '', strong: false, link: '' },
+})
+const noticeForm = computed(() => noticeDrafts[noticeChannel.value])
 const sendMode = ref<'now' | 'schedule'>('now')
 const sendAt = ref('')
-const publishedNotice = ref<NoticePayload | null>(null)
-const pendingNotice = ref<PendingNotice | null>(null)
+const publishedNotices = reactive<Record<NoticeChannel, NoticePayload | null>>({ formal: null, game: null })
+const pendingNotices = reactive<Record<NoticeChannel, PendingNotice | null>>({ formal: null, game: null })
+const publishedNotice = computed(() => publishedNotices[noticeChannel.value])
+const pendingNotice = computed(() => pendingNotices[noticeChannel.value])
 const noticeSaving = ref(false)
 const noticeSending = ref(false)
 const noticeWithdrawing = ref(false)
@@ -663,8 +690,8 @@ const streamClients = ref(0)
 // 预览标题：标题优先，无标题时取正文首个非空行（与客户端横幅一致）
 const previewTitle = computed(
   () =>
-    noticeForm.title.trim() ||
-    noticeForm.content.split(/\r?\n/).find((s) => s.trim())?.trim() ||
+    noticeForm.value.title.trim() ||
+    noticeForm.value.content.split(/\r?\n/).find((s) => s.trim())?.trim() ||
     '公告标题',
 )
 
@@ -676,8 +703,10 @@ function formatTime(ts: number): string {
 }
 
 function applyNoticeState(state: NoticeState) {
-  publishedNotice.value = state.notice_published ?? null
-  pendingNotice.value = state.notice_pending_task ?? null
+  publishedNotices.formal = state.notice_published ?? null
+  pendingNotices.formal = state.notice_pending_task ?? null
+  publishedNotices.game = state.notice_game_published ?? null
+  pendingNotices.game = state.notice_game_pending_task ?? null
 }
 
 // 与后端 getOnlineWindowMinutes 保持一致：在线窗口 = 心跳间隔*60 + 宽限
@@ -697,18 +726,28 @@ async function loadPolicy() {
     policy.log_clean_time = data.log_clean_time ?? '03:00'
     forceOnline.value = policy.force_online_activate === '1'
 
-    noticeForm.title = data.notice_title ?? ''
-    noticeForm.content = data.notice_content ?? ''
-    noticeForm.strong = data.notice_strong === '1'
-    noticeForm.link = data.notice_link ?? ''
+    noticeDrafts.formal = {
+      title: data.notice_title ?? '',
+      content: data.notice_content ?? '',
+      strong: data.notice_strong === '1',
+      link: data.notice_link ?? '',
+    }
+    noticeDrafts.game = {
+      title: data.notice_game_title ?? '',
+      content: data.notice_game_content ?? '',
+      strong: data.notice_game_strong === '1',
+      link: data.notice_game_link ?? '',
+    }
     applyNoticeState(data)
     streamClients.value = data.notice_stream_clients ?? 0
     // 老数据迁移：只有已发布公告（历史 notice）时，回填到草稿便于继续编辑
-    if (!noticeForm.title && !noticeForm.content && data.notice_published) {
-      noticeForm.title = data.notice_published.title
-      noticeForm.content = data.notice_published.content
-      noticeForm.strong = data.notice_published.strong
-      noticeForm.link = data.notice_published.link
+    if (!noticeDrafts.formal.title && !noticeDrafts.formal.content && data.notice_published) {
+      noticeDrafts.formal = {
+        title: data.notice_published.title,
+        content: data.notice_published.content,
+        strong: data.notice_published.strong,
+        link: data.notice_published.link,
+      }
     }
   } catch {
     // 拦截器已提示
@@ -725,13 +764,8 @@ async function savePolicy() {
       log_retention_days: String(policy.log_retention_days),
       log_clean_time: policy.log_clean_time,
     })
-    // 系统公告：保存设置后按所选发送方式立即生效（立即发送=马上推送，定时发送=到点自动推送）
-    await updateConfig({
-      notice_title: noticeForm.title,
-      notice_content: noticeForm.content,
-      notice_strong: noticeForm.strong ? '1' : '0',
-      notice_link: noticeForm.link.trim(),
-    })
+    // 系统公告：两个版本的草稿一起保存，再按当前通道 + 所选发送方式生效
+    await updateConfig(draftConfig())
     let noticeTip = ''
     if (!noticeContentEmpty()) {
       if (sendMode.value === 'now') {
@@ -741,10 +775,10 @@ async function savePolicy() {
       } else {
         const ts = sendAt.value ? new Date(sendAt.value.replace(/-/g, '/')).getTime() : 0
         if (!ts || ts <= Date.now()) {
-          noticeTip = '，公告已保存，请选择晚于当前时间的定时发送时间'
+          noticeTip = `，${noticeChannelLabel.value}公告已保存，请选择晚于当前时间的定时发送时间`
         } else {
           applyNoticeState(await scheduleNotice({ ...buildNoticeBody(), sendAt: new Date(ts).toISOString() }))
-          noticeTip = `，公告将于 ${formatTime(ts)} 自动推送`
+          noticeTip = `，${noticeChannelLabel.value}公告将于 ${formatTime(ts)} 自动推送`
         }
       }
     }
@@ -757,37 +791,47 @@ async function savePolicy() {
   }
 }
 
+// 两个版本的草稿配置（正式版沿用旧键名，游戏版加 _game 后缀）
+function draftConfig(): Partial<SystemConfig> {
+  return {
+    notice_title: noticeDrafts.formal.title,
+    notice_content: noticeDrafts.formal.content,
+    notice_strong: noticeDrafts.formal.strong ? '1' : '0',
+    notice_link: noticeDrafts.formal.link.trim(),
+    notice_game_title: noticeDrafts.game.title,
+    notice_game_content: noticeDrafts.game.content,
+    notice_game_strong: noticeDrafts.game.strong ? '1' : '0',
+    notice_game_link: noticeDrafts.game.link.trim(),
+  }
+}
+
 function buildNoticeBody() {
   return {
-    title: noticeForm.title.trim(),
-    content: noticeForm.content,
-    strong: noticeForm.strong,
-    link: noticeForm.link.trim(),
+    channel: noticeChannel.value,
+    title: noticeForm.value.title.trim(),
+    content: noticeForm.value.content,
+    strong: noticeForm.value.strong,
+    link: noticeForm.value.link.trim(),
   }
 }
 
 function noticeContentEmpty(): boolean {
-  return !noticeForm.title.trim() && !noticeForm.content.trim()
+  return !noticeForm.value.title.trim() && !noticeForm.value.content.trim()
 }
 
 // 依据后端返回的真实送达连接数给出提示，避免无客户端在线时误报“已推送”
 function deliveredTip(res: NoticeSendResult): string {
   const n = res.notice_delivered ?? 0
   return n > 0
-    ? `公告已推送到 ${n} 个在线客户端`
+    ? `${noticeChannelLabel.value}公告已推送到 ${n} 个在线客户端`
     : '当前无客户端保持实时连接，公告将在客户端下次心跳时同步'
 }
 
 async function handleSaveDraft() {
   noticeSaving.value = true
   try {
-    await updateConfig({
-      notice_title: noticeForm.title,
-      notice_content: noticeForm.content,
-      notice_strong: noticeForm.strong ? '1' : '0',
-      notice_link: noticeForm.link.trim(),
-    })
-    ElMessage.success('公告草稿已保存（未推送到客户端）')
+    await updateConfig(draftConfig())
+    ElMessage.success(`${noticeChannelLabel.value}公告草稿已保存（未推送到客户端）`)
   } catch {
     // 拦截器已提示
   } finally {
@@ -829,7 +873,7 @@ async function handleScheduleNotice() {
   noticeSending.value = true
   try {
     applyNoticeState(await scheduleNotice({ ...buildNoticeBody(), sendAt: new Date(ts).toISOString() }))
-    ElMessage.success(`已设置定时发送：${formatTime(ts)}`)
+    ElMessage.success(`已设置${noticeChannelLabel.value}公告定时发送：${formatTime(ts)}`)
   } catch {
     // 拦截器已提示
   } finally {
@@ -839,7 +883,7 @@ async function handleScheduleNotice() {
 
 async function handleCancelSchedule() {
   try {
-    await ElMessageBox.confirm('确定取消已设置的定时发送吗？', '取消定时发送', {
+    await ElMessageBox.confirm(`确定取消${noticeChannelLabel.value}已设置的定时发送吗？`, '取消定时发送', {
       type: 'warning',
       confirmButtonText: '取消定时',
       cancelButtonText: '返回',
@@ -848,7 +892,7 @@ async function handleCancelSchedule() {
     return
   }
   try {
-    applyNoticeState(await cancelScheduledNotice())
+    applyNoticeState(await cancelScheduledNotice(noticeChannel.value))
     ElMessage.success('已取消定时发送')
   } catch {
     // 拦截器已提示
@@ -857,7 +901,7 @@ async function handleCancelSchedule() {
 
 async function handleWithdraw() {
   try {
-    await ElMessageBox.confirm('撤销后所有客户端将立即隐藏公告栏，确定撤销吗？', '撤销公告', {
+    await ElMessageBox.confirm(`撤销后所有${noticeChannelLabel.value}客户端将立即隐藏公告栏，确定撤销吗？`, '撤销公告', {
       type: 'warning',
       confirmButtonText: '撤销',
       cancelButtonText: '取消',
@@ -867,8 +911,8 @@ async function handleWithdraw() {
   }
   noticeWithdrawing.value = true
   try {
-    applyNoticeState(await withdrawNotice())
-    ElMessage.success('公告已撤销')
+    applyNoticeState(await withdrawNotice(noticeChannel.value))
+    ElMessage.success(`${noticeChannelLabel.value}公告已撤销`)
   } catch {
     // 拦截器已提示
   } finally {

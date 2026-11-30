@@ -8,6 +8,9 @@ import { logger } from '../config/logger';
 //   SSE 断线不影响授权校验（心跳负责作废/过期/下线），心跳失败也不影响公告实时性。
 // ============================================================
 
+/** 产品线：正式版 / 游戏版（公告按产品线分别发布，互不串台） */
+export type ProductLine = 'formal' | 'game';
+
 /** 结构化公告（客户端用于横幅两行标题 + 详情弹窗 + 链接跳转） */
 export interface NoticeData {
   title: string;
@@ -37,8 +40,9 @@ export interface NoticeEvent {
   agencies?: AgencyWireItem[];
 }
 
-// 已建立的 SSE 连接（每个元素是一个尚未结束的 HTTP 响应）
-const clients = new Set<Response>();
+// 已建立的 SSE 连接 -> 该连接所属产品线（每个键是一个尚未结束的 HTTP 响应）
+// 公告按产品线分别发布，广播时只投递给同产品线的连接
+const clients = new Map<Response, ProductLine>();
 
 // 保活：每 25s 向所有连接写一行 SSE 注释，避免中间代理（Nginx/网关）按空闲超时断开
 const KEEPALIVE_MS = 25 * 1000;
@@ -47,7 +51,7 @@ let keepaliveTimer: NodeJS.Timeout | null = null;
 function ensureKeepalive(): void {
   if (keepaliveTimer) return;
   keepaliveTimer = setInterval(() => {
-    for (const res of clients) {
+    for (const res of clients.keys()) {
       try {
         res.write(': ping\n\n');
       } catch {
@@ -71,8 +75,8 @@ function writeNotice(res: Response, event: NoticeEvent): void {
 }
 
 /** 新客户端接入：登记连接并立即下发当前公告快照，避免等待下一次变更。 */
-export function addClient(res: Response, initial: NoticeEvent): void {
-  clients.add(res);
+export function addClient(res: Response, initial: NoticeEvent, product: ProductLine = 'formal'): void {
+  clients.set(res, product);
   ensureKeepalive();
   writeNotice(res, initial);
 }
@@ -88,29 +92,27 @@ export function removeClient(res: Response): void {
  * 由 AccountEventService 在加载时注册，公告变更时同步推送到账号 SSE 连接。
  * 用注册方式而非直接 import，避免 NoticeBroadcaster ← ConfigService 的循环依赖。
  */
-let accountSink: ((event: NoticeEvent) => number) | null = null;
+let accountSink: ((product: ProductLine, event: NoticeEvent) => number) | null = null;
 
-export function setAccountNoticeSink(sink: (event: NoticeEvent) => number): void {
+export function setAccountNoticeSink(sink: (product: ProductLine, event: NoticeEvent) => number): void {
   accountSink = sink;
 }
 
-/** 广播公告变更到所有在线连接，返回实际写入成功的连接数。 */
-export function broadcastNotice(event: NoticeEvent): number {
+/** 广播一条产品线公告到该产品线的所有在线连接，返回实际写入成功的连接数。 */
+export function broadcastNotice(product: ProductLine, event: NoticeEvent): number {
   // 账号模式（Bearer token）连接与卡密模式连接各自独立，两边都要送达
   if (accountSink) {
     try {
-      accountSink(event);
+      accountSink(product, event);
     } catch (e) {
-      logger.warn(`SSE 公告广播（账号通道）失败：${String(e)}`);
+      logger.warn(`SSE 公告广播（账号通道，${product}）失败：${String(e)}`);
     }
   }
-  const total = clients.size;
-  if (total === 0) {
-    logger.info('SSE 公告广播：当前无客户端保持实时连接，公告将在客户端下次心跳/启动时同步');
-    return 0;
-  }
   let sent = 0;
-  for (const res of clients) {
+  let total = 0;
+  for (const [res, line] of clients) {
+    if (line !== product) continue;
+    total++;
     try {
       writeNotice(res, event);
       sent++;
@@ -118,8 +120,19 @@ export function broadcastNotice(event: NoticeEvent): number {
       clients.delete(res);
     }
   }
-  logger.info(`SSE 公告广播：${sent}/${total} 个在线连接已收到更新`);
+  if (total === 0) {
+    logger.info(`SSE 公告广播（${product}）：当前无该版本客户端保持实时连接，公告将在客户端下次心跳/启动时同步`);
+    return 0;
+  }
+  logger.info(`SSE 公告广播（${product}）：${sent}/${total} 个在线连接已收到更新`);
   return sent;
+}
+
+/** 两条产品线各自下发不同公告（如代理商列表变更需重建完整事件），返回送达总数。 */
+export function broadcastNoticeAll(events: Record<ProductLine, NoticeEvent>): number {
+  const formal = broadcastNotice('formal', events.formal);
+  const game = broadcastNotice('game', events.game);
+  return formal + game;
 }
 
 /** 当前在线连接数（供后台/诊断查看）。 */

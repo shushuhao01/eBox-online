@@ -4,7 +4,7 @@ import { AppDataSource } from '../config/database';
 import { Account } from '../entities/account/Account';
 import { LicenseKey } from '../entities/LicenseKey';
 import { Entitlements, getEntitlements } from './EntitlementService';
-import { setAccountNoticeSink, type NoticeEvent } from './NoticeBroadcaster';
+import { setAccountNoticeSink, type NoticeEvent, type ProductLine } from './NoticeBroadcaster';
 
 // ============================================================
 // 账号实时事件推送（SSE）连接池
@@ -18,6 +18,9 @@ const clients = new Map<string, Set<Response>>();
 
 /** 连接 -> 机器指纹（admin 设备踢下线时按指纹精确投递） */
 const clientMeta = new WeakMap<Response, { machineFp: string }>();
+
+/** 连接 -> 账号所属产品线（公告按产品线分别下发，避免正式版/游戏版串台） */
+const clientProduct = new WeakMap<Response, ProductLine>();
 
 // 保活：每 25s 写一行 SSE 注释，避免中间代理按空闲超时断开
 const KEEPALIVE_MS = 25 * 1000;
@@ -64,6 +67,7 @@ export function addAccountClient(
   initial: Entitlements,
   machineFp?: string,
   initialNotice?: NoticeEvent,
+  product: ProductLine = 'formal',
 ): void {
   let set = clients.get(accountId);
   if (!set) {
@@ -71,6 +75,7 @@ export function addAccountClient(
     clients.set(accountId, set);
   }
   set.add(res);
+  clientProduct.set(res, product);
   const fp = String(machineFp || '').trim().toLowerCase();
   if (fp) clientMeta.set(res, { machineFp: fp });
   ensureKeepalive();
@@ -84,13 +89,14 @@ function writeNotice(res: Response, event: NoticeEvent): void {
 }
 
 /**
- * 向全部账号连接广播公告（账号模式客户端没有本机卡密，无法连卡密公告通道）。
+ * 向指定产品线的账号连接广播公告（账号模式客户端没有本机卡密，无法连卡密公告通道）。
  * 兼容老客户端：同时保留 notice 字符串字段。
  */
-export function broadcastAccountNotice(event: NoticeEvent): number {
+export function broadcastAccountNotice(product: ProductLine, event: NoticeEvent): number {
   let sent = 0;
   for (const set of clients.values()) {
     for (const res of set) {
+      if ((clientProduct.get(res) ?? 'formal') !== product) continue;
       try {
         writeNotice(res, event);
         sent++;

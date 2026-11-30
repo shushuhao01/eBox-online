@@ -44,6 +44,11 @@ const schema = Joi.object({
   notice_content: Joi.string().allow('').max(2000).optional(),
   notice_strong: Joi.string().valid('0', '1').optional(),
   notice_link: Joi.string().allow('').max(500).uri({ scheme: ['http', 'https'] }).optional(),
+  // 游戏版公告草稿（与正式版各自独立，键名加 _game 后缀）
+  notice_game_title: Joi.string().allow('').max(80).optional(),
+  notice_game_content: Joi.string().allow('').max(2000).optional(),
+  notice_game_strong: Joi.string().valid('0', '1').optional(),
+  notice_game_link: Joi.string().allow('').max(500).uri({ scheme: ['http', 'https'] }).optional(),
   online_threshold_minutes: Joi.number().integer().min(1).max(1440).optional(),
   // 操作日志自动清理：保留天数 + 每日清理时间（HH:mm）
   log_retention_days: Joi.number().integer().min(1).max(365).optional(),
@@ -84,16 +89,33 @@ const noticeBodySchema = Joi.object({
   strong: Joi.boolean().optional(),
   link: Joi.string().allow('').max(500).uri({ scheme: ['http', 'https'] }).optional(),
   sendAt: Joi.alternatives().try(Joi.date().iso(), Joi.number().integer().positive()).optional(),
+  // 公告通道：formal=正式版（缺省） game=游戏版
+  channel: Joi.string().valid('formal', 'game').optional(),
 });
 
-/** 当前公告状态（已发布 + 待定时任务），供列表与操作后回显 */
+/** 公告通道：缺省按正式版处理，兼容未升级的老后台 */
+type NoticeChannel = 'formal' | 'game';
+function channelOf(v: unknown): NoticeChannel {
+  return v === 'game' ? 'game' : 'formal';
+}
+function channelLabel(c: NoticeChannel): string {
+  return c === 'game' ? '游戏版' : '正式版';
+}
+
+/** 当前公告状态（已发布 + 待定时任务），两条产品线分别返回，供列表与操作后回显 */
 async function noticeState(): Promise<{
   notice_published: Awaited<ReturnType<typeof getNoticePayload>>;
   notice_pending_task: Awaited<ReturnType<typeof getPendingNotice>>;
+  notice_game_published: Awaited<ReturnType<typeof getNoticePayload>>;
+  notice_game_pending_task: Awaited<ReturnType<typeof getPendingNotice>>;
 }> {
+  const [formal, game] = await Promise.all([getNoticePayload('formal'), getNoticePayload('game')]);
+  const [formalPending, gamePending] = await Promise.all([getPendingNotice('formal'), getPendingNotice('game')]);
   return {
-    notice_published: await getNoticePayload(),
-    notice_pending_task: await getPendingNotice(),
+    notice_published: formal,
+    notice_pending_task: formalPending,
+    notice_game_published: game,
+    notice_game_pending_task: gamePending,
   };
 }
 
@@ -117,6 +139,8 @@ router.get('/', async (_req, res) => {
   // 发布态/定时任务以结构化对象返回，隐藏内部 JSON 字符串键，避免前端误用
   delete all.notice_payload;
   delete all.notice_pending;
+  delete all.notice_game_payload;
+  delete all.notice_game_pending;
   ok(res, { ...all, ...(await noticeState()), notice_stream_clients: onlineCount() });
 });
 
@@ -148,24 +172,27 @@ router.put('/', async (req, res) => {
   const all = maskSecrets(await getConfigAll());
   delete all.notice_payload;
   delete all.notice_pending;
+  delete all.notice_game_payload;
+  delete all.notice_game_pending;
   ok(res, { ...all, ...(await noticeState()) });
 });
 
 // ==================== 系统公告：立即发送 / 定时发送 / 取消 / 撤销 ====================
 
-// 立即发送：先保存草稿，再推送到所有在线客户端
+// 立即发送：先保存草稿，再推送到该产品线（正式版/游戏版）的所有在线客户端
 router.post('/notice/send', async (req, res) => {
   const { error, value } = noticeBodySchema.validate(req.body || {});
   if (error) return fail(res, `参数错误：${error.message}`, 400);
-  const draft = hasDraftFields(value) ? pickDraft(value) : await getNoticeDraft();
+  const channel = channelOf(value.channel);
+  const draft = hasDraftFields(value) ? pickDraft(value) : await getNoticeDraft(channel);
   if (!draft.title.trim() && !draft.content.trim()) return fail(res, '请填写公告标题或内容', 400);
-  await saveNoticeDraft(draft);
-  const { event, delivered } = await publishNotice();
+  await saveNoticeDraft(channel, draft);
+  const { event, delivered } = await publishNotice(channel);
   await writeOperationLog(
     req.auth!.userId,
-    '发送系统公告',
+    `发送${channelLabel(channel)}系统公告`,
     '系统设置',
-    JSON.stringify({ title: draft.title, strong: draft.strong, link: draft.link, notice: event.notice, delivered }),
+    JSON.stringify({ channel, title: draft.title, strong: draft.strong, link: draft.link, notice: event.notice, delivered }),
     clientIp(req)
   );
   ok(res, { ...(await noticeState()), notice_delivered: delivered });
@@ -175,18 +202,19 @@ router.post('/notice/send', async (req, res) => {
 router.post('/notice/schedule', async (req, res) => {
   const { error, value } = noticeBodySchema.validate(req.body || {});
   if (error) return fail(res, `参数错误：${error.message}`, 400);
+  const channel = channelOf(value.channel);
   const sendAt = value.sendAt ? new Date(value.sendAt).getTime() : 0;
   if (!sendAt || Number.isNaN(sendAt)) return fail(res, '请选择发送时间', 400);
   if (sendAt <= Date.now() + 10 * 1000) return fail(res, '发送时间需晚于当前时间', 400);
-  const draft = hasDraftFields(value) ? pickDraft(value) : await getNoticeDraft();
+  const draft = hasDraftFields(value) ? pickDraft(value) : await getNoticeDraft(channel);
   if (!draft.title.trim() && !draft.content.trim()) return fail(res, '请填写公告标题或内容', 400);
-  await saveNoticeDraft(draft);
-  const pending = await scheduleNotice(sendAt);
+  await saveNoticeDraft(channel, draft);
+  const pending = await scheduleNotice(channel, sendAt);
   await writeOperationLog(
     req.auth!.userId,
-    '定时发送系统公告',
+    `定时发送${channelLabel(channel)}系统公告`,
     '系统设置',
-    JSON.stringify({ title: draft.title, strong: draft.strong, link: draft.link, sendAt }),
+    JSON.stringify({ channel, title: draft.title, strong: draft.strong, link: draft.link, sendAt }),
     clientIp(req)
   );
   ok(res, { ...(await noticeState()), notice_pending_task: pending });
@@ -194,15 +222,17 @@ router.post('/notice/schedule', async (req, res) => {
 
 // 取消定时发送
 router.post('/notice/cancel', async (req, res) => {
-  await cancelScheduledNotice();
-  await writeOperationLog(req.auth!.userId, '取消定时公告', '系统设置', '', clientIp(req));
+  const channel = channelOf(req.body?.channel ?? req.query.channel);
+  await cancelScheduledNotice(channel);
+  await writeOperationLog(req.auth!.userId, `取消${channelLabel(channel)}定时公告`, '系统设置', '', clientIp(req));
   ok(res, await noticeState());
 });
 
-// 撤销公告：立即让所有客户端隐藏公告栏
+// 撤销公告：立即让该产品线的客户端隐藏公告栏
 router.post('/notice/withdraw', async (req, res) => {
-  await withdrawNotice();
-  await writeOperationLog(req.auth!.userId, '撤销系统公告', '系统设置', '', clientIp(req));
+  const channel = channelOf(req.body?.channel ?? req.query.channel);
+  await withdrawNotice(channel);
+  await writeOperationLog(req.auth!.userId, `撤销${channelLabel(channel)}系统公告`, '系统设置', '', clientIp(req));
   ok(res, await noticeState());
 });
 

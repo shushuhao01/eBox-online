@@ -2,7 +2,7 @@ import { Repository, SelectQueryBuilder } from 'typeorm';
 import { AppDataSource } from '../config/database';
 import { ClientAgencyClick } from '../entities/ClientAgencyClick';
 import { getConfigValue, setConfigValue, getNoticeEvent } from './ConfigService';
-import { broadcastNotice, type NoticeEvent } from './NoticeBroadcaster';
+import { broadcastNoticeAll, type NoticeEvent, type ProductLine } from './NoticeBroadcaster';
 import { resolveLocation, parseUserAgent } from './SiteAnalyticsService';
 import { log } from '../config/logger';
 
@@ -130,14 +130,16 @@ export async function getAgencyPayload(): Promise<AgencyItem[]> {
 }
 
 /** 心跳/SSE 统一的完整下发事件（公告 + 代理商），保证任一变更都不会覆盖另一侧 */
-export async function getClientEvent(): Promise<NoticeEvent> {
-  const [notice, agencies] = await Promise.all([getNoticeEvent(), getAgencyPayload()]);
+export async function getClientEvent(channel: ProductLine = 'formal'): Promise<NoticeEvent> {
+  const [notice, agencies] = await Promise.all([getNoticeEvent(channel), getAgencyPayload()]);
   return { ...notice, agencies };
 }
 
-/** 推送当前完整状态到全部在线客户端，返回送达连接数 */
+/** 推送当前完整状态到全部在线客户端（公告按产品线各自取用），返回送达连接数 */
 export async function broadcastClientEvent(): Promise<number> {
-  return broadcastNotice(await getClientEvent());
+  // 代理商列表是两条产品线共用的，重建事件时必须各自带上本产品线的公告，否则会互相覆盖
+  const [formal, game] = await Promise.all([getClientEvent('formal'), getClientEvent('game')]);
+  return broadcastNoticeAll({ formal, game });
 }
 
 export async function getPendingAgencies(): Promise<PendingAgency | null> {

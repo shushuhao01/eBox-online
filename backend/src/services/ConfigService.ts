@@ -1,7 +1,7 @@
 import { AppDataSource } from '../config/database';
 import { SystemConfig } from '../entities/SystemConfig';
 import { log } from '../config/logger';
-import { broadcastNotice, type NoticeData, type NoticeEvent } from './NoticeBroadcaster';
+import { broadcastNotice, type NoticeData, type NoticeEvent, type ProductLine } from './NoticeBroadcaster';
 
 const DEFAULTS: Record<string, string> = {
   heartbeat_interval_hours: '6',
@@ -17,6 +17,13 @@ const DEFAULTS: Record<string, string> = {
   // 公告发布态（JSON）与待定时发布任务（JSON）
   notice_payload: '',
   notice_pending: '',
+  // 游戏版公告（独立通道；键名以 _game 结尾，结构与正式版一致）
+  notice_game_title: '',
+  notice_game_content: '',
+  notice_game_strong: '0',
+  notice_game_link: '',
+  notice_game_payload: '',
+  notice_game_pending: '',
   online_threshold_minutes: '30',
   // 操作日志自动清理：保留天数（默认 1 天=24 小时），每日清理时间 HH:mm
   log_retention_days: '1',
@@ -105,13 +112,13 @@ export async function setConfigValue(key: string, value: string): Promise<void> 
     if (!title) {
       await saveConfig('notice_payload', '');
       await saveConfig('notice_pending', '');
-      broadcastNotice(toNoticeEvent(null));
+      broadcastNotice('formal', toNoticeEvent(null));
       return;
     }
     const payload: NoticePayload = { title, content: '', strong: false, link: '', publishedAt: Date.now() };
     await saveConfig('notice_payload', JSON.stringify(payload));
     await saveConfig('notice_pending', '');
-    broadcastNotice(toNoticeEvent(payload));
+    broadcastNotice('formal', toNoticeEvent(payload));
   }
 }
 
@@ -168,42 +175,48 @@ function toNoticeEvent(payload: NoticePayload | null): NoticeEvent {
   return { notice: data.title || firstLine(data.content, 500), noticeData: data };
 }
 
+/** 公告通道键名：正式版沿用现有键名（兼容老后台与老数据），游戏版统一加 _game 后缀 */
+function noticeKey(base: string, channel: ProductLine): string {
+  return channel === 'game' ? `${base}_game` : base;
+}
+
 /** 读取当前草稿（管理端编辑区回显） */
-export async function getNoticeDraft(): Promise<NoticeDraft> {
+export async function getNoticeDraft(channel: ProductLine = 'formal'): Promise<NoticeDraft> {
   const [title, content, strong, link] = await Promise.all([
-    getConfigValue('notice_title'),
-    getConfigValue('notice_content'),
-    getConfigValue('notice_strong'),
-    getConfigValue('notice_link'),
+    getConfigValue(noticeKey('notice_title', channel)),
+    getConfigValue(noticeKey('notice_content', channel)),
+    getConfigValue(noticeKey('notice_strong', channel)),
+    getConfigValue(noticeKey('notice_link', channel)),
   ]);
   return { title, content, strong: strong === '1', link };
 }
 
 /** 保存草稿（不推送、不影响已发布公告） */
-export async function saveNoticeDraft(draft: NoticeDraft): Promise<void> {
+export async function saveNoticeDraft(channel: ProductLine, draft: NoticeDraft): Promise<void> {
   await Promise.all([
-    saveConfig('notice_title', draft.title || ''),
-    saveConfig('notice_content', draft.content || ''),
-    saveConfig('notice_strong', draft.strong ? '1' : '0'),
-    saveConfig('notice_link', draft.link || ''),
+    saveConfig(noticeKey('notice_title', channel), draft.title || ''),
+    saveConfig(noticeKey('notice_content', channel), draft.content || ''),
+    saveConfig(noticeKey('notice_strong', channel), draft.strong ? '1' : '0'),
+    saveConfig(noticeKey('notice_link', channel), draft.link || ''),
   ]);
 }
 
-/** 读取已发布公告；老库只有 notice 字符串时自动兜底为纯标题公告 */
-export async function getNoticePayload(): Promise<NoticePayload | null> {
-  const parsed = parseJson<NoticePayload>(await getConfigValue('notice_payload'));
+/** 读取已发布公告；老库只有 notice 字符串时自动兜底为纯标题公告（仅正式版） */
+export async function getNoticePayload(channel: ProductLine = 'formal'): Promise<NoticePayload | null> {
+  const parsed = parseJson<NoticePayload>(await getConfigValue(noticeKey('notice_payload', channel)));
   const data = normalizeData(parsed);
   if (data) {
     return { ...data, publishedAt: Number(parsed?.publishedAt) || 0 };
   }
+  if (channel === 'game') return null;
   const legacy = (await getConfigValue('notice')).trim();
   if (!legacy) return null;
   return { title: legacy, content: '', strong: false, link: '', publishedAt: 0 };
 }
 
 /** 读取待定时发布任务 */
-export async function getPendingNotice(): Promise<PendingNotice | null> {
-  const parsed = parseJson<PendingNotice>(await getConfigValue('notice_pending'));
+export async function getPendingNotice(channel: ProductLine = 'formal'): Promise<PendingNotice | null> {
+  const parsed = parseJson<PendingNotice>(await getConfigValue(noticeKey('notice_pending', channel)));
   if (!parsed) return null;
   const data = normalizeData(parsed.payload);
   const publishAt = Number(parsed.publishAt) || 0;
@@ -211,9 +224,9 @@ export async function getPendingNotice(): Promise<PendingNotice | null> {
   return { payload: { ...data, publishedAt: publishAt }, publishAt };
 }
 
-/** 心跳/SSE 统一下发内容（notice 兼容串 + noticeData 结构化数据） */
-export async function getNoticeEvent(): Promise<NoticeEvent> {
-  return toNoticeEvent(await getNoticePayload());
+/** 心跳/SSE 统一下发内容（notice 兼容串 + noticeData 结构化数据），按客户端产品线取对应公告 */
+export async function getNoticeEvent(channel: ProductLine = 'formal'): Promise<NoticeEvent> {
+  return toNoticeEvent(await getNoticePayload(channel));
 }
 
 function buildPayload(draft: NoticeDraft, publishedAt: number): NoticePayload | null {
@@ -235,58 +248,64 @@ export interface NoticePublishResult {
 }
 
 /** 立即发送：把当前草稿发布为线上公告并实时推送（草稿为空等价于撤销） */
-export async function publishNotice(): Promise<NoticePublishResult> {
-  const draft = await getNoticeDraft();
+export async function publishNotice(channel: ProductLine = 'formal'): Promise<NoticePublishResult> {
+  const draft = await getNoticeDraft(channel);
   const payload = buildPayload(draft, Date.now());
-  if (!payload) return withdrawNotice();
-  await saveConfig('notice_payload', JSON.stringify(payload));
-  await saveConfig('notice', payload.title);
-  await saveConfig('notice_pending', '');
+  if (!payload) return withdrawNotice(channel);
+  await saveConfig(noticeKey('notice_payload', channel), JSON.stringify(payload));
+  // 兼容字段：老客户端/老后台只认纯文本公告，仅正式版维护（游戏版客户端均已支持 noticeData）
+  if (channel === 'formal') await saveConfig('notice', payload.title);
+  await saveConfig(noticeKey('notice_pending', channel), '');
   const event = toNoticeEvent(payload);
-  const delivered = broadcastNotice(event);
-  log.info(`系统公告已发布：${payload.title || '(无标题)'}（送达 ${delivered} 个在线连接）`);
+  const delivered = broadcastNotice(channel, event);
+  log.info(`系统公告已发布（${channel === 'game' ? '游戏版' : '正式版'}）：${payload.title || '(无标题)'}（送达 ${delivered} 个在线连接）`);
   return { event, delivered };
 }
 
 /** 定时发送：保存草稿并登记待发布任务，由每分钟的定时任务到点推送 */
-export async function scheduleNotice(publishAt: number): Promise<PendingNotice | null> {
-  const draft = await getNoticeDraft();
+export async function scheduleNotice(channel: ProductLine, publishAt: number): Promise<PendingNotice | null> {
+  const draft = await getNoticeDraft(channel);
   const payload = buildPayload(draft, publishAt);
   if (!payload) {
-    await saveConfig('notice_pending', '');
+    await saveConfig(noticeKey('notice_pending', channel), '');
     return null;
   }
   const pending: PendingNotice = { payload, publishAt };
-  await saveConfig('notice_pending', JSON.stringify(pending));
-  log.info(`系统公告已登记定时发送：${new Date(publishAt).toISOString()}`);
+  await saveConfig(noticeKey('notice_pending', channel), JSON.stringify(pending));
+  log.info(`系统公告已登记定时发送（${channel === 'game' ? '游戏版' : '正式版'}）：${new Date(publishAt).toISOString()}`);
   return pending;
 }
 
 /** 取消定时发送（不影响已发布公告） */
-export async function cancelScheduledNotice(): Promise<void> {
-  await saveConfig('notice_pending', '');
+export async function cancelScheduledNotice(channel: ProductLine = 'formal'): Promise<void> {
+  await saveConfig(noticeKey('notice_pending', channel), '');
 }
 
 /** 撤销公告：清空已发布内容并实时通知客户端隐藏横幅 */
-export async function withdrawNotice(): Promise<NoticePublishResult> {
-  await saveConfig('notice_payload', '');
-  await saveConfig('notice', '');
-  await saveConfig('notice_pending', '');
+export async function withdrawNotice(channel: ProductLine = 'formal'): Promise<NoticePublishResult> {
+  await saveConfig(noticeKey('notice_payload', channel), '');
+  if (channel === 'formal') await saveConfig('notice', '');
+  await saveConfig(noticeKey('notice_pending', channel), '');
   const event = toNoticeEvent(null);
-  const delivered = broadcastNotice(event);
-  log.info(`系统公告已撤销（送达 ${delivered} 个在线连接）`);
+  const delivered = broadcastNotice(channel, event);
+  log.info(`系统公告已撤销（${channel === 'game' ? '游戏版' : '正式版'}，送达 ${delivered} 个在线连接）`);
   return { event, delivered };
 }
 
-/** 定时任务入口：待发布任务到点即发布（每分钟调用一次） */
+/** 定时任务入口：两条产品线的待发布任务到点即发布（每分钟调用一次） */
 export async function processScheduledNotice(): Promise<void> {
-  const pending = await getPendingNotice();
+  await processChannel('formal');
+  await processChannel('game');
+}
+
+async function processChannel(channel: ProductLine): Promise<void> {
+  const pending = await getPendingNotice(channel);
   if (!pending) return;
   if (pending.publishAt > Date.now()) return;
   const payload = pending.payload;
-  await saveConfig('notice_payload', JSON.stringify(payload));
-  await saveConfig('notice', payload.title);
-  await saveConfig('notice_pending', '');
-  broadcastNotice(toNoticeEvent(payload));
-  log.info(`定时公告已自动发布：${payload.title || '(无标题)'}`);
+  await saveConfig(noticeKey('notice_payload', channel), JSON.stringify(payload));
+  if (channel === 'formal') await saveConfig('notice', payload.title);
+  await saveConfig(noticeKey('notice_pending', channel), '');
+  broadcastNotice(channel, toNoticeEvent(payload));
+  log.info(`定时公告已自动发布（${channel === 'game' ? '游戏版' : '正式版'}）：${payload.title || '(无标题)'}`);
 }

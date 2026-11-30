@@ -527,7 +527,16 @@ router.get('/account/events', requireAccount, async (req, res) => {
     res.flushHeaders?.();
 
     // 账号模式没有本机卡密：公告/代理商随账号长连接一起下发（首次连接先给快照）
-    addAccountClient(auth.account.id, res, entitlements, String(req.query.machineFp || ''), await getClientEvent());
+    // 公告按账号产品线下发：正式版账号只收正式版公告，游戏版账号只收游戏版公告
+    const product = auth.account.product === 'game' ? 'game' : 'formal';
+    addAccountClient(
+      auth.account.id,
+      res,
+      entitlements,
+      String(req.query.machineFp || ''),
+      await getClientEvent(product),
+      product,
+    );
     const cleanup = () => removeAccountClient(auth.account.id, res);
     req.on('close', cleanup);
     req.on('error', cleanup);

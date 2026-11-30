@@ -408,7 +408,8 @@ export async function clientHeartbeat(
     })
   );
 
-  const noticeEvent = await getNoticeEvent();
+  // 公告按产品线下发：游戏版卡密只看游戏版公告，正式版卡密只看正式版公告
+  const noticeEvent = await getNoticeEvent(key.product === 'game' ? 'game' : 'formal');
   // 授权策略随心跳下发：客户端同步到本地注册表（在线码；未登记离线码用本地默认）
   const heartbeatIntervalHours = Number(await getConfigValue('heartbeat_interval_hours')) || 6;
   const forceOnlineActivate = (await getConfigValue('force_online_activate')) === '1';

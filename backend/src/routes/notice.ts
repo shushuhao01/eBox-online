@@ -38,7 +38,9 @@ router.get('/notice/stream', async (req, res) => {
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
-  addClient(res, await getClientEvent());
+  // 卡密带产品线：游戏版卡密只收游戏版公告，正式版卡密只收正式版公告
+  const channel = key.product === 'game' ? 'game' : 'formal';
+  addClient(res, await getClientEvent(channel), channel);
 
   const cleanup = () => removeClient(res);
   req.on('close', cleanup);
