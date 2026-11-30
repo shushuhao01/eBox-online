@@ -42,6 +42,54 @@ export const MAX_LOGIN_FAILS = 5;
 export const LOCK_MINUTES = 10;
 const ONLINE_DEVICE_WINDOW_MINUTES = 30;
 
+/** 产品线：formal=正式版 game=游戏版。账号在哪条产品线注册/激活，就只能在对应客户端登录。 */
+export type ProductLine = 'formal' | 'game';
+
+export function normalizeProductLine(raw: string | null | undefined): ProductLine | null {
+  const v = String(raw || '').trim().toLowerCase();
+  return v === 'formal' || v === 'game' ? (v as ProductLine) : null;
+}
+
+function productMismatchError(bound: ProductLine): ApiError {
+  return new ApiError(
+    bound === 'game'
+      ? '该账号为游戏版账号，请在游戏版客户端登录；如未安装游戏版，请前往官网下载'
+      : '该账号为正式版账号，请在正式版客户端登录；如未安装正式版，请前往官网下载',
+    1031
+  );
+}
+
+/**
+ * 解析账号所属产品线：
+ * 1) 已绑定 product 直接返回；
+ * 2) 企业子账户跟随企业所有者；
+ * 3) 存量账号按名下卡密的产品线推断（仅在只有单一产品线时认定；历史双版本混合保持未绑定）。
+ */
+async function resolveAccountProduct(account: Account): Promise<ProductLine | null> {
+  if (account.product) return normalizeProductLine(account.product);
+
+  let ownerAccountId = String(account.id);
+  if (account.enterpriseId) {
+    const ent = await enterpriseRepo().findOneBy({ id: account.enterpriseId });
+    if (ent?.ownerAccountId) {
+      const owner = await accountRepo().findOneBy({ id: ent.ownerAccountId });
+      if (owner?.product) return normalizeProductLine(owner.product);
+      if (owner) ownerAccountId = String(owner.id);
+    }
+  }
+
+  const rows = await keyRepo()
+    .createQueryBuilder('k')
+    .select('k.product', 'product')
+    .where('k.account_id = :id', { id: ownerAccountId })
+    .groupBy('k.product')
+    .getRawMany<{ product: string | null }>();
+  const products = Array.from(
+    new Set(rows.map((r) => normalizeProductLine(r.product)).filter((v): v is ProductLine => v !== null))
+  );
+  return products.length === 1 ? products[0] : null;
+}
+
 /** 手机号脱敏：138****1234 */
 function maskPhone(phone: string): string {
   const p = String(phone || '').trim();
@@ -60,6 +108,8 @@ export interface RegisterInput {
   agreementVersion?: number;
   deviceFp?: string;
   ip?: string;
+  /** 注册来源客户端产品线：formal / game（由客户端上报） */
+  product?: string;
 }
 
 export interface LoginInput {
@@ -73,6 +123,8 @@ export interface LoginInput {
   userAgent?: string;
   /** 个人席位换机确认：首次登录不带；用户确认后以 true 重发，才真正解绑/扣次数 */
   confirmSwitch?: boolean;
+  /** 登录客户端产品线：formal / game（由客户端上报；旧客户端不传则不校验） */
+  product?: string;
 }
 
 export function normalizeLogin(raw: string): string {
@@ -164,6 +216,7 @@ export async function registerAccount(input: RegisterInput): Promise<Account> {
     nickname: nickname || null,
     email,
     phone,
+    product: normalizeProductLine(input.product),
     status: 1,
     lockCount: 0,
     lockedUntil: null,
@@ -392,6 +445,15 @@ export async function loginAccount(input: LoginInput): Promise<LoginResult> {
     }
     throw invalid;
   }
+
+  // 产品线隔离：正式版 / 游戏版账号互不通用（旧客户端不传 product，保持兼容放行）
+  const clientProduct = normalizeProductLine(input.product);
+  const boundProduct = await resolveAccountProduct(account);
+  if (boundProduct && clientProduct && boundProduct !== clientProduct) {
+    throw productMismatchError(boundProduct);
+  }
+  // 存量账号首次按卡密推断出产品线时落库，之后按严格规则校验
+  if (boundProduct && !account.product) account.product = boundProduct;
 
   // 换机两步协议：先检查是否需要换机，未确认时不解绑、不扣次数、不踢人
   const fp = String(input.deviceFp || '').trim();

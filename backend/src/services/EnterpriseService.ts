@@ -313,6 +313,7 @@ export async function createTeamMember(
       everEnterprise: 1,
       role: 3,
       enterpriseId: ctx.enterprise.id,
+      product: admin.product || null,
       lastLoginAt: null,
       lastLoginIp: null,
     })

@@ -64,6 +64,8 @@ const registerSchema = Joi.object({
   phone: Joi.string().allow('').max(32),
   agreementVersion: Joi.number().integer().min(1).default(1),
   deviceFp: Joi.string().allow('').max(64).default(''),
+  /** 注册来源客户端：formal=正式版 game=游戏版 */
+  product: Joi.string().valid('formal', 'game').optional(),
 });
 
 const loginSchema = Joi.object({
@@ -78,6 +80,8 @@ const loginSchema = Joi.object({
    * 不传 = 旧客户端，保持原有自动换机行为（向后兼容）
    */
   confirmSwitch: Joi.boolean().optional(),
+  /** 登录客户端：formal=正式版 game=游戏版（旧客户端不传，服务端不做版本校验） */
+  product: Joi.string().valid('formal', 'game').optional(),
 });
 
 function maskFp(fp: string | null): string {

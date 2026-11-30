@@ -24,6 +24,10 @@ export class Account {
   @Column({ type: 'varchar', length: 32, nullable: true })
   phone!: string | null;
 
+  /** 产品线绑定：formal=正式版 game=游戏版 NULL=未绑定（存量账号，登录时按卡密推断） */
+  @Column({ type: 'varchar', length: 8, nullable: true, comment: 'formal=正式版 game=游戏版 NULL=未绑定' })
+  product!: string | null;
+
   @Column({ type: 'tinyint', default: 1, comment: '1=正常 2=停用 3=锁定' })
   status!: number;
 

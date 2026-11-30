@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS \`accounts\` (
   \`nickname\` VARCHAR(64) NULL,
   \`email\` VARCHAR(128) NULL,
   \`phone\` VARCHAR(32) NULL,
+  \`product\` VARCHAR(8) NULL COMMENT 'formal=正式版 game=游戏版 NULL=未绑定',
   \`status\` TINYINT NOT NULL DEFAULT 1 COMMENT '1=正常 2=停用 3=锁定',
   \`lock_count\` INT NOT NULL DEFAULT 0,
   \`locked_until\` DATETIME NULL,
@@ -374,6 +375,11 @@ const DEVICE_COLUMNS: Array<{ name: string; ddl: string }> = [
   { name: 'account_id', ddl: 'BIGINT UNSIGNED NULL' },
 ];
 
+/** accounts 增量字段（产品线隔离：正式版 / 游戏版账号互不通用） */
+const ACCOUNT_COLUMNS: Array<{ name: string; ddl: string }> = [
+  { name: 'product', ddl: "VARCHAR(8) NULL COMMENT 'formal=正式版 game=游戏版 NULL=未绑定'" },
+];
+
 /** skus 增量字段（M6 能力覆盖，可空） */
 const SKU_COLUMNS: Array<{ name: string; ddl: string }> = [
   { name: 'caps_json', ddl: 'TEXT NULL' },
@@ -552,6 +558,7 @@ export async function ensureAccountSchema(): Promise<void> {
     await runner.query(CREATE_MARKETING_RECIPIENTS);
 
     await ensureColumns(runner, 'license_keys', LICENSE_KEY_COLUMNS);
+    await ensureColumns(runner, 'accounts', ACCOUNT_COLUMNS);
     await ensureColumns(runner, 'devices', DEVICE_COLUMNS);
     await ensureColumns(runner, 'account_devices', ACCOUNT_DEVICE_COLUMNS);
     await ensureColumns(runner, 'skus', SKU_COLUMNS);

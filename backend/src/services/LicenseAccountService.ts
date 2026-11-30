@@ -11,7 +11,7 @@ import {
   keyIsPermanent,
   type Entitlements,
 } from './EntitlementService';
-import { recordAgreements } from './AccountService';
+import { recordAgreements, normalizeProductLine } from './AccountService';
 import { openEnterpriseForActivation } from './EnterpriseService';
 import { writeOperationLog } from './LogService';
 import { sendTemplate } from './NotifyService';
@@ -218,6 +218,22 @@ export async function activateForAccount(account: Account, input: ActivateAccoun
   }
   if (key.status === 2 || key.status === 4 || key.status === 5) throw new ApiError('该卡密已作废或已失效', 1004);
   if (key.status === 3) throw new ApiError('该卡密已过期', 1004);
+
+  // 产品线隔离：卡密与账号必须属于同一版本（正式版 / 游戏版），防止低价版本互相顶替
+  const keyProduct = normalizeProductLine(key.product);
+  if (account.product && keyProduct && account.product !== keyProduct) {
+    throw new ApiError(
+      keyProduct === 'game'
+        ? '该卡密为游戏版卡密，请在游戏版客户端激活；如未安装游戏版，请前往官网下载'
+        : '该卡密为正式版卡密，请在正式版客户端激活；如未安装正式版，请前往官网下载',
+      2011
+    );
+  }
+  // 未绑定产品线的存量账号：首次激活时按卡密归属落库
+  if (!account.product && keyProduct) {
+    account.product = keyProduct;
+    await AppDataSource.getRepository(Account).save(account);
+  }
 
   const targetTier = key.tier === 2 ? 2 : 1;
   const targetLevel = key.level === 2 ? 2 : 1;
