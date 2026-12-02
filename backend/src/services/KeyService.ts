@@ -172,7 +172,14 @@ function parsedExpireAt(parsed: NonNullable<ReturnType<typeof decodeAndVerify>>,
 export async function clientActivate(
   code: string,
   machineFp: string,
-  opts: { ip?: string; os?: string; appVersion?: string; clientTime?: number }
+  opts: {
+    ip?: string;
+    os?: string;
+    appVersion?: string;
+    clientTime?: number;
+    /** 账号侧激活链路内部调用（/license/activate）：此时由账号侧负责建企业/绑账号，不能按设备侧拦截 */
+    fromAccount?: boolean;
+  }
 ): Promise<ActivateResult> {
   const parsed = decodeAndVerify(code);
   if (!parsed) throw new ApiError('激活码无效', 1001);
@@ -208,7 +215,9 @@ export async function clientActivate(
   // 本接口是设备侧激活，旧客户端只走这里：未绑定账号就放行，会导致企业没被创建、
   // 卡被绑死在一台机器上，团队无法使用。已绑定账号（accountId 非空）的放行，
   // 因为账号侧激活成功后的本机写入正是再走一次本接口。
-  if (key.tier === 2 && !key.accountId) {
+  // fromAccount=true：账号侧激活链路（/license/activate）在写入 accountId 之前会复用本函数
+  // 登记设备，此时卡密还没绑定账号，必须放行（企业/席位由账号侧随后创建）。
+  if (key.tier === 2 && !key.accountId && !opts.fromAccount) {
     throw new ApiError('企业版卡密需登录账号后激活，请更新到最新版客户端并登录', 1013);
   }
 

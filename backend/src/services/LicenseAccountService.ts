@@ -328,11 +328,13 @@ export async function activateForAccount(account: Account, input: ActivateAccoun
   }
 
   // 调用既有客户端激活链路：校验绑定关系、登记设备、写心跳流水（不改变旧逻辑）
+  // fromAccount：本链路随后会把卡密归属到账号并建企业，unbound 企业卡不算设备侧违规
   const activated = await clientActivate(input.code, input.machineFp, {
     ip: input.ip,
     os: input.os,
     appVersion: input.appVersion,
     clientTime: input.clientTime || nowSec,
+    fromAccount: true,
   });
   if (activated.online === false) {
     // 未登记码已在上面拦截，这里仅作防御
