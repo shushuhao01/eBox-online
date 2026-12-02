@@ -178,16 +178,6 @@ export async function isEnterpriseMember(account: Account): Promise<boolean> {
   return !rows.length || Number(rows[0].role) !== 1;
 }
 
-/** 企业是否已到期（到期期间拒绝核销扩容码/激活企业卡） */
-async function enterpriseExpired(enterpriseId: string): Promise<boolean> {
-  const rows: Array<{ expire_at: string | null }> = await AppDataSource.query(
-    'SELECT expire_at FROM enterprises WHERE id = ? LIMIT 1',
-    [enterpriseId]
-  );
-  if (!rows.length || !rows[0].expire_at) return false;
-  return new Date(rows[0].expire_at).getTime() <= Date.now();
-}
-
 export interface ActivateAccountResult {
   entitlements: Entitlements;
   key: KeySummary;
@@ -250,9 +240,10 @@ export async function activateForAccount(account: Account, input: ActivateAccoun
     if (account.everEnterprise === 1 || account.enterpriseId) {
       throw new ApiError('企业版不支持降级为个人版，请续费或升级企业版', 2003);
     }
-  } else if (account.enterpriseId) {
-    throw new ApiError('当前账号已属于企业，请通过席位扩容码增加席位', 2004);
   }
+  // 企业管理员提交企业版卡密 = 本企业续费/升级（子账户已在上方 2002 拦截）。
+  // 席位只能由席位扩容码调整，这里不走扩容流程，也不要求企业未到期——
+  // 已到期企业正是要靠这张卡续费恢复。
 
   const currentKey = await findEffectiveKey(account);
   const currentTier = currentKey ? (currentKey.tier === 2 ? 2 : 1) : 0;
@@ -268,10 +259,6 @@ export async function activateForAccount(account: Account, input: ActivateAccoun
       throw new ApiError('永久卡不支持被时长卡覆盖', 2006);
     }
   }
-  if (account.enterpriseId && (await enterpriseExpired(account.enterpriseId))) {
-    throw new ApiError('企业已到期，请先续费后再操作', 2007);
-  }
-
   const nowSec = Math.floor(Date.now() / 1000);
   const now = new Date();
   const upgraded = !!currentKey && (targetTier > currentTier || targetLevel > currentLevel);
@@ -407,7 +394,15 @@ export async function activateForAccount(account: Account, input: ActivateAccoun
 
   let enterpriseCode: string | null = null;
   if (targetTier === 2) {
-    const result = await openEnterpriseForActivation(account, key, seats, permanent, newExpireSec, input.enterpriseName);
+    const result = await openEnterpriseForActivation(
+      account,
+      key,
+      seats,
+      permanent,
+      newExpireSec,
+      input.enterpriseName,
+      !deferred
+    );
     enterpriseCode = result.code;
   }
 

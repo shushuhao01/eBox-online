@@ -50,18 +50,32 @@ export async function generateEnterpriseCode(): Promise<{ code: string; prefix: 
   throw new ApiError('企业码生成失败，请重试', 500);
 }
 
-/** 企业卡密激活：创建企业 + 管理员成员 + 账号归属 */
+/** 企业卡密激活：创建企业 + 管理员成员 + 账号归属；已属企业时按本企业续费/升级处理 */
 export async function openEnterpriseForActivation(
   account: Account,
   key: LicenseKey,
   seats: number,
   permanent: boolean,
   expireSec: number,
-  enterpriseName?: string
+  enterpriseName?: string,
+  applyNow = true
 ): Promise<Enterprise> {
   if (account.enterpriseId) {
     const existing = await enterpriseRepo().findOneBy({ id: account.enterpriseId });
-    if (existing) return existing;
+    if (existing) {
+      // 企业管理员用企业版卡密续费/升级：权益到期以企业表为准，必须同步企业到期时间，
+      // 否则卡密日期变了、企业权益仍是旧日期。预约生效（applyNow=false）不提前延长。
+      if (applyNow) {
+        existing.expireAt = permanent ? null : new Date(expireSec * 1000);
+        // 仅恢复「已到期」，管理员主动停用（2）不在此自动开启
+        if (existing.status === 3) existing.status = 1;
+        await enterpriseRepo().save(existing);
+      }
+      // 续费卡也要归到本企业名下，否则 findActiveKeys 按 enterprise_id 查不到这张新卡
+      key.enterpriseId = existing.id;
+      await keyRepo().save(key);
+      return existing;
+    }
   }
   const { code, prefix } = await generateEnterpriseCode();
   const name = (enterpriseName || '').trim() || `${account.nickname || account.login} 的团队`;
