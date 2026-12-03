@@ -86,6 +86,7 @@ const brandGroups = [
       { file: 'santiao.png', name: '三条' },
       { file: 'qianniu.png', name: '千牛' },
       { file: 'doudian.png', name: '抖店工作台' },
+      { file: 'pinduoduo.png', name: '拼多多商家' },
       { file: 'netease-music.png', name: '网易云音乐' },
       { file: 'bitbrowser.png', name: '比特浏览器' },
       { file: 'adspower.png', name: 'AdsPower' },
