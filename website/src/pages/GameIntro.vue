@@ -30,9 +30,11 @@
               <img
                 v-for="(img, i) in heroImages"
                 :key="img + i"
-                :src="img"
+                :src="shouldLoadImage(i) ? img : undefined"
                 :alt="`游戏版专题图 ${i + 1}`"
                 class="game-carousel-img"
+                decoding="async"
+                :fetchpriority="i === 0 ? 'high' : 'low'"
                 @click="openLightbox(i)"
               />
             </div>
@@ -296,6 +298,13 @@ const heroImages = computed<string[]>(() => {
 const current = ref(0)
 const lightboxIndex = ref(-1)
 let carouselTimer: number | undefined
+
+/** 按需加载：只请求当前图与下一张，避免多张 1MB+ 大图并发抢占带宽导致加载慢/失败 */
+function shouldLoadImage(i: number) {
+  const len = heroImages.value.length
+  if (i === 0) return true
+  return i === current.value || i === (current.value + 1) % len
+}
 
 function openLightbox(idx: number) {
   lightboxIndex.value = idx

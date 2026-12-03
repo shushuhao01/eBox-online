@@ -24,10 +24,12 @@
               <img
                 v-for="(url, idx) in heroImages"
                 :key="url"
-                :src="url"
+                :src="shouldLoadSlide(idx) ? url : undefined"
                 class="hero-slide"
                 :class="{ active: idx === activeIndex }"
                 alt=""
+                decoding="async"
+                :fetchpriority="idx === 0 ? 'high' : 'low'"
                 @click="openLightbox(idx)"
               />
             </div>
@@ -282,6 +284,13 @@ const heroImages = computed(() => {
 const activeIndex = ref(0)
 const lightboxIndex = ref(-1)
 let slideTimer: number | undefined
+
+/** 按需加载：只请求当前图与下一张，避免多张配图并发抢占首屏带宽 */
+function shouldLoadSlide(idx: number) {
+  const len = heroImages.value.length
+  if (idx === 0) return true
+  return idx === activeIndex.value || idx === (activeIndex.value + 1) % len
+}
 
 function goToSlide(idx: number) {
   activeIndex.value = idx
