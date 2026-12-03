@@ -224,12 +224,37 @@ if ! git diff --quiet; then
     STASHED=1
 fi
 OLD_HEAD=$(git rev-parse HEAD)
-if ! git pull origin main > /tmp/ebox-pull.log 2>&1; then
-    tail -n 20 /tmp/ebox-pull.log
+if ! git fetch origin main > /tmp/ebox-fetch.log 2>&1; then
+    tail -n 20 /tmp/ebox-fetch.log
     [ -n "${STASHED:-}" ] && git stash pop >/dev/null 2>&1 || true
-    fail "git pull 失败（见上方输出）"
+    fail "git fetch 失败（见上方输出）"
 fi
-ok "代码已更新到最新"
+
+# 子仓库采用 force push 覆盖同步，服务器本地若存在独立提交就会与远端分叉；
+# 此时 git pull 会直接报 "Need to specify how to reconcile divergent branches"。
+# 部署目录以远端 main 为准：能快进就快进，分叉则备份后强制对齐。
+if git merge-base --is-ancestor origin/main HEAD; then
+    info "本地已是远端最新（或领先远端），无需更新"
+elif git merge-base --is-ancestor HEAD origin/main; then
+    if ! git merge --ff-only origin/main > /tmp/ebox-pull.log 2>&1; then
+        tail -n 20 /tmp/ebox-pull.log
+        [ -n "${STASHED:-}" ] && git stash pop >/dev/null 2>&1 || true
+        fail "快进合并失败（见上方输出）"
+    fi
+    ok "代码已更新到最新（快进）"
+else
+    warn "本地分支与远端 main 已分叉，将强制对齐到远端（部署目录以远端 main 为准）"
+    warn "以下为本地独有提交，如有需要请先自行处理："
+    git log --oneline origin/main..HEAD | sed 's/^/    /'
+    git diff origin/main..HEAD > /tmp/ebox-local-backup.patch 2>/dev/null || true
+    warn "本地独有改动已备份到 /tmp/ebox-local-backup.patch"
+    if ! git reset --hard origin/main > /tmp/ebox-reset.log 2>&1; then
+        tail -n 20 /tmp/ebox-reset.log
+        [ -n "${STASHED:-}" ] && git stash pop >/dev/null 2>&1 || true
+        fail "无法重置到 origin/main（见上方输出）"
+    fi
+    ok "已重置到 origin/main"
+fi
 # 展示本次更新的文件变更（新增=绿 删除=红 修改=黄）
 show_git_changes "$OLD_HEAD"
 info "本次更新提交："
