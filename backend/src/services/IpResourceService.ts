@@ -930,7 +930,7 @@ export async function reportResourceProbe(
   await resourceRepo().save(r);
 }
 
-/** 可用资源：个人池未占用 / 成员已分配未占用 */
+/** 可用资源：个人池未占用 / 企业池管理员可见空闲资源 / 成员已分配未占用 */
 export async function listAvailable(account: Account): Promise<IpResourceView[]> {
   const ctx = await resolvePoolForRead(account);
 
@@ -946,15 +946,32 @@ export async function listAvailable(account: Account): Promise<IpResourceView[]>
     return decorateResources(rows, ctx, account);
   }
 
-  const qb = resourceRepo()
-    .createQueryBuilder('r')
-    .innerJoin(IpAssignment, 'a', 'a.resource_id = r.id')
-    .where('r.scope = 2 AND r.enterprise_id = :entId AND r.status = 1', { entId: ctx.enterpriseId })
-    .andWhere('a.status = 1');
   if (ctx.role === 'member') {
-    qb.andWhere('a.member_account_id = :memberId', { memberId: account.id });
+    // 成员：仅本人名下已分配且当前空闲（未绑定任何环境）的资源
+    const rows = await resourceRepo()
+      .createQueryBuilder('r')
+      .innerJoin(IpAssignment, 'a', 'a.resource_id = r.id')
+      .where('r.scope = 2 AND r.enterprise_id = :entId AND r.status = 1', { entId: ctx.enterpriseId })
+      .andWhere('a.member_account_id = :memberId AND a.status = 1', { memberId: account.id })
+      .andWhere('NOT EXISTS (SELECT 1 FROM ip_assignments oc WHERE oc.resource_id = r.id AND oc.status = 2)')
+      .orderBy('r.id', 'DESC')
+      .getMany();
+    return decorateResources(rows, ctx, account);
   }
-  const rows = await qb.orderBy('r.id', 'DESC').getMany();
+
+  // 企业管理员：空闲资源（未分配给任何成员、无占用）＋ 自己名下已分配未占用的资源；
+  // 已分配给其他成员（status=1）或正被环境占用（status=2）的资源不出现在选择器。
+  // 释放后（企业池回到 status=1 / 回收为 3）空闲资源会立即重新出现在这里。
+  const rows = await resourceRepo()
+    .createQueryBuilder('r')
+    .where('r.scope = 2 AND r.enterprise_id = :entId AND r.status = 1', { entId: ctx.enterpriseId })
+    .andWhere('NOT EXISTS (SELECT 1 FROM ip_assignments oc WHERE oc.resource_id = r.id AND oc.status = 2)')
+    .andWhere(
+      'NOT EXISTS (SELECT 1 FROM ip_assignments oa WHERE oa.resource_id = r.id AND oa.status = 1 AND oa.member_account_id <> :selfId)',
+      { selfId: account.id }
+    )
+    .orderBy('r.id', 'DESC')
+    .getMany();
   return decorateResources(rows, ctx, account);
 }
 
@@ -1013,6 +1030,11 @@ export async function bindResource(
       a.releasedAt = null;
       a.releaseReason = null;
       if (ctx.scope === 1 && String(a.memberAccountId) !== String(account.id)) {
+        a.memberAccountId = account.id;
+      }
+      // 企业管理员绑定回收/已释放（status=3）的历史分配：归属随之转到管理员名下，
+      // 释放后回到 status=1 仍能在管理员选择器中重新出现，而不会误回到原成员
+      if (ctx.scope === 2 && ctx.role === 'admin' && a.status === 3) {
         a.memberAccountId = account.id;
       }
     }
